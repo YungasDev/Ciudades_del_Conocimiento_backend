@@ -1,13 +1,16 @@
 import {
   BadRequestException,
   Injectable,
+  InternalServerErrorException,
+  Logger,
   NotFoundException,
 } from '@nestjs/common';
 import { InjectRepository } from '@nestjs/typeorm';
 import { randomBytes } from 'node:crypto';
-import { mkdirSync, writeFileSync } from 'node:fs';
+import { mkdirSync, unlinkSync, writeFileSync } from 'node:fs';
 import { join } from 'node:path';
 import { Repository } from 'typeorm';
+import { createClient, SupabaseClient } from '@supabase/supabase-js';
 import { Actor } from '../actors/entities/actor.entity';
 import { uploadsDir } from '../common/utils/uploads-dir';
 import { Post } from '../posts/entities/post.entity';
@@ -30,7 +33,10 @@ interface UploadedFile {
 
 @Injectable()
 export class MediaService {
+  private readonly logger = new Logger(MediaService.name);
   private readonly uploadsDir = uploadsDir();
+  private readonly supabase: SupabaseClient | null;
+  private readonly bucket: string;
 
   constructor(
     @InjectRepository(Media)
@@ -41,6 +47,20 @@ export class MediaService {
     private readonly actorsRepository: Repository<Actor>,
   ) {
     mkdirSync(this.uploadsDir, { recursive: true });
+
+    const url = this.normalizeSupabaseUrl(process.env.SUPABASE_URL);
+    const key = process.env.SUPABASE_SERVICE_ROLE_KEY?.trim();
+    this.bucket = process.env.SUPABASE_BUCKET?.trim() || 'media';
+
+    if (url && key) {
+      this.supabase = createClient(url, key, {
+        auth: { persistSession: false, autoRefreshToken: false },
+      });
+      this.logger.log(`Storage de imágenes: Supabase bucket "${this.bucket}"`);
+    } else {
+      this.supabase = null;
+      this.logger.log('Storage de imágenes: disco local (uploads/)');
+    }
   }
 
   list() {
@@ -66,7 +86,9 @@ export class MediaService {
     }
 
     const filename = `${Date.now()}-${randomBytes(5).toString('hex')}.${extension}`;
-    writeFileSync(join(this.uploadsDir, filename), file.buffer);
+    const path = this.supabase
+      ? await this.uploadToSupabase(file, filename)
+      : this.saveToDisk(file, filename);
 
     const media = this.mediaRepository.create({
       filename,
@@ -74,7 +96,7 @@ export class MediaService {
       mimeType: file.mimetype,
       size: file.size,
       alt: alt.trim(),
-      path: `/uploads/${filename}`,
+      path,
       width: null,
       height: null,
     });
@@ -96,7 +118,71 @@ export class MediaService {
       );
     }
 
+    await this.deleteStoredFile(media);
     await this.mediaRepository.remove(media);
     return { ok: true };
+  }
+
+  private saveToDisk(file: UploadedFile, filename: string): string {
+    writeFileSync(join(this.uploadsDir, filename), file.buffer);
+    return `/uploads/${filename}`;
+  }
+
+  private async uploadToSupabase(
+    file: UploadedFile,
+    filename: string,
+  ): Promise<string> {
+    const objectPath = `uploads/${filename}`;
+    const { error } = await this.supabase!.storage
+      .from(this.bucket)
+      .upload(objectPath, file.buffer, {
+        contentType: file.mimetype,
+        upsert: false,
+      });
+
+    if (error) {
+      this.logger.error(`Error subiendo a Supabase: ${error.message}`);
+      throw new InternalServerErrorException(
+        'No se pudo subir la imagen al almacenamiento',
+      );
+    }
+
+    const { data } = this.supabase!.storage
+      .from(this.bucket)
+      .getPublicUrl(objectPath);
+    return data.publicUrl;
+  }
+
+  private async deleteStoredFile(media: Media): Promise<void> {
+    // Imagen en Supabase: la URL pública contiene /storage/v1/object/public/<bucket>/
+    const marker = `/storage/v1/object/public/${this.bucket}/`;
+    const markerIndex = media.path.indexOf(marker);
+
+    if (this.supabase && markerIndex !== -1) {
+      const objectPath = media.path.slice(markerIndex + marker.length);
+      const { error } = await this.supabase.storage
+        .from(this.bucket)
+        .remove([objectPath]);
+      if (error) {
+        this.logger.warn(
+          `No se pudo borrar ${objectPath} de Supabase: ${error.message}`,
+        );
+      }
+      return;
+    }
+
+    // Imagen local legacy (/uploads/xxx)
+    if (media.path.startsWith('/uploads/')) {
+      const localPath = join(this.uploadsDir, media.filename);
+      try {
+        unlinkSync(localPath);
+      } catch {
+        // Si ya no existe en disco, no bloqueamos el borrado del registro.
+      }
+    }
+  }
+
+  private normalizeSupabaseUrl(value?: string): string {
+    return (value ?? '').trim().replace(/\/rest\/v1\/?$/, '').replace(/\/$/, '');
   }
 }
